@@ -1,0 +1,91 @@
+# 工作流名称：在 GitHub Actions 页面中显示为任务标题
+name: Sync All Dify Images to Aliyun ACR
+ 
+# 触发条件：仅允许通过 GitHub Web 界面手动触发（点击 "Run workflow"）
+on:
+  workflow_dispatch:  # 手动触发模式，适用于按需同步镜像（如部署前准备）
+ 
+# 全局环境变量：供所有步骤（steps）引用
+env:
+  # 阿里云 ACR 个人版实例的公网地址
+  # 格式：crpi-<实例ID>.<地域>.personal.cr.aliyuncs.com
+  # 注意：个人版 ACR 仅支持公网地址，且必须使用此格式
+  REGISTRY: crpi-8wztsgpfioijpyx6.cn-shanghai.personal.cr.aliyuncs.com
+  
+  # 命名空间（Namespace）
+  NAMESPACE: "qwer20260211"
+ 
+# 定义一个名为 'sync' 的任务（Job）
+jobs:
+  sync:
+    # 指定运行环境：使用 GitHub 托管的最新 Ubuntu 虚拟机
+    runs-on: ubuntu-latest
+    
+    # 任务包含的具体步骤（按顺序执行）
+    steps:
+      # 步骤 1：登录到阿里云 ACR
+      - name: Login to Aliyun ACR
+        run: |
+          # 使用 GitHub Secrets 中的安全凭证进行 Docker 登录
+          # --password-stdin：从标准输入读取密码，避免密码出现在命令行历史或日志中
+          # ACR 个人版不支持 AccessKey，必须使用「独立登录密码」（在 ACR 控制台设置）
+          echo "${{ secrets.ACR_PASSWORD }}" | \
+          docker login --username "${{ secrets.ACR_USERNAME }}" \
+                       --password-stdin ${{ env.REGISTRY }}
+ 
+      # 步骤 2：拉取公共镜像并推送到 ACR，仅同步尚未存在的镜像
+      - name: Pull and Push Only Missing Images
+        run: |
+          # 定义 Dify v1.11.0 官方部署所需的所有容器镜像列表
+          # 这些镜像来自 Docker Hub 或公开仓库
+          IMAGES=(
+            "langgenius/dify-api:1.11.0"
+            "langgenius/dify-web:1.11.0"
+            "postgres:15-alpine"          # 数据库
+            "redis:6-alpine"              # 缓存
+            "nginx:latest"                # 反向代理
+            "busybox:latest"              # 工具镜像（常用于 initContainer）
+            "langgenius/dify-plugin-daemon:0.5.2-local"
+          )
+ 
+          # 遍历每一个源镜像
+          for img in "${IMAGES[@]}"; do
+            # ACR 的镜像仓库名称不支持 '/' 字符
+            # 将源镜像名中的 '/' 替换为 '_'，例如：
+            #   langgenius/dify-api → langgenius_dify-api
+            acr_tag=$(echo "$img" | sed 's|/|_|g')
+            
+            # 构造完整的 ACR 镜像地址：
+            # <REGISTRY>/<NAMESPACE>/<处理后的镜像名>:<标签>
+            full_acr_image="${{ env.REGISTRY }}/${{ env.NAMESPACE }}/$acr_tag"
+ 
+            # 检查该镜像是否已存在于 ACR（避免重复推送，节省时间和带宽）
+            # docker manifest inspect：查询远程镜像是否存在（需 Docker CLI 支持）
+            if docker manifest inspect "$full_acr_image" &>/dev/null; then
+              echo "✅ $full_acr_image already exists — skipping."
+              echo "----------------------------------------"
+              continue  # 跳过当前镜像，继续下一个
+            fi
+ 
+            # 从公共仓库（如 Docker Hub）拉取源镜像
+            echo "🔄 Pulling source image: $img"
+            if ! docker pull "$img"; then
+              echo "❌ Failed to pull $img" >&2
+              exit 1  # 拉取失败则立即终止整个工作流
+            fi
+ 
+            # 为本地镜像打上 ACR 地址的新标签
+            echo "🏷️ Tagging as: $full_acr_image"
+            docker tag "$img" "$full_acr_image"
+ 
+            # 将镜像推送到阿里云 ACR
+            echo "📤 Pushing to Aliyun ACR..."
+            if ! docker push "$full_acr_image"; then
+              echo "❌ Failed to push $full_acr_image" >&2
+              exit 1  # 推送失败则立即终止
+            fi
+ 
+            # 成功提示
+            echo "✅ Successfully synced: $img → $full_acr_image"
+            echo "----------------------------------------"
+          done
